@@ -1,0 +1,92 @@
+# REVIEW ONLY: do not install before separate approval and protection readback.
+name: Engineering 3 admission only
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  precheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      ADMISSION_INITIATOR_ID: ${{ vars.ADMISSION_INITIATOR_ID }}
+      ADMISSION_HEAD: ${{ vars.ADMISSION_HEAD }}
+    steps:
+      - name: Reject unexpected entry before requesting approval
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import os, re
+          e=os.environ
+          i=e.get('ADMISSION_INITIATOR_ID','')
+          h=e.get('ADMISSION_HEAD','')
+          if not (re.fullmatch(r'[1-9][0-9]*',i) and i!='340202496' and re.fullmatch(r'[a-f0-9]{40}',h) and h!='0'*40 and e.get('GITHUB_REPOSITORY_ID')=='1488946070' and e.get('GITHUB_EVENT_NAME')=='workflow_dispatch' and e.get('GITHUB_RUN_ATTEMPT')=='1' and e.get('GITHUB_REF')=='refs/heads/main' and e.get('GITHUB_SHA')==h and e.get('GITHUB_WORKFLOW_SHA')==h and e.get('GITHUB_ACTOR_ID')==i and e.get('GITHUB_ACTOR')==e.get('GITHUB_TRIGGERING_ACTOR')):
+              raise SystemExit('PRECHECK_DENIED')
+          PYCODE
+  admission:
+    needs: precheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    environment: closet-current-dispatcher
+    env:
+      ADMISSION_INITIATOR_ID: ${{ vars.ADMISSION_INITIATOR_ID }}
+      ADMISSION_ENVIRONMENT_ID: ${{ vars.ADMISSION_ENVIRONMENT_ID }}
+      ADMISSION_HEAD: ${{ vars.ADMISSION_HEAD }}
+    steps:
+      - name: Verify public GitHub admission evidence (no publishing)
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, re, urllib.request
+          REPO='nickhaney916-lang/closet-current-dispatcher-runner'
+          REPO_ID=1488946070
+          OWNER_ID=340202496
+          BRANCH='main'
+          REF='refs/heads/main'
+          PATH='.github/workflows/admission-only.yml'
+          ENVIRONMENT='closet-current-dispatcher'
+
+          def require(ok, label):
+              if not ok: raise ValueError(label)
+
+          def number(s):
+              require(isinstance(s,str) and re.fullmatch(r'[1-9][0-9]*',s), 'missing/invalid pinned ID')
+              return int(s)
+
+          def admit(e, get):
+              initiator=number(e.get('ADMISSION_INITIATOR_ID'))
+              environment=number(e.get('ADMISSION_ENVIRONMENT_ID'))
+              run_id=number(e.get('GITHUB_RUN_ID'))
+              head=e.get('ADMISSION_HEAD','')
+              require(re.fullmatch(r'[a-f0-9]{40}',head) and head!='0'*40,'missing pinned commit')
+              require(initiator != OWNER_ID,'owner cannot initiate')
+              require(e.get('GITHUB_REPOSITORY')==REPO and e.get('GITHUB_REPOSITORY_ID')==str(REPO_ID),'repository')
+              require(e.get('GITHUB_EVENT_NAME')=='workflow_dispatch' and e.get('GITHUB_RUN_ATTEMPT')=='1','event/attempt')
+              require(e.get('GITHUB_REF')==REF and e.get('GITHUB_SHA')==head and e.get('GITHUB_WORKFLOW_SHA')==head,'ref/source')
+              require(e.get('GITHUB_WORKFLOW_REF')==f'{REPO}/{PATH}@{REF}','workflow source path')
+              require(e.get('GITHUB_ACTOR_ID')==str(initiator) and e.get('GITHUB_ACTOR')==e.get('GITHUB_TRIGGERING_ACTOR'),'context identity')
+              run=get(f'/actions/runs/{run_id}')
+              require(run['id']==run_id and run['repository']['id']==REPO_ID and run['head_repository']['id']==REPO_ID,'run repository')
+              require(run['event']=='workflow_dispatch' and run['run_attempt']==1 and run['head_branch']==BRANCH and run['head_sha']==head,'run event/ref/source')
+              require(run['path'] in (PATH,PATH+'@'+BRANCH,PATH+'@'+REF),'run workflow path')
+              require(run['actor']['id']==initiator and run['triggering_actor']['id']==initiator,'run actor IDs')
+              require(run['actor']['login']==e['GITHUB_ACTOR'] and run['triggering_actor']['login']==e['GITHUB_TRIGGERING_ACTOR'],'run actor login')
+              approvals=get(f'/actions/runs/{run_id}/approvals')
+              require(isinstance(approvals,list) and len(approvals)==1,'missing/ambiguous approval history')
+              a=approvals[0]
+              require(a['state']=='approved' and a['user']['id']==OWNER_ID and a['user']['type']=='User','owner approval')
+              require(len(a['environments'])==1 and a['environments'][0]['id']==environment and a['environments'][0]['name']==ENVIRONMENT,'approval environment')
+              require(a['comment']==f'admission-only run={run_id} head={head}','approval binding')
+              current=get('/git/ref/heads/main')
+              require(current['ref']==REF and current['object']['type']=='commit' and current['object']['sha']==head,'current branch drift')
+              return {'result':'ADMISSION_ONLY_OK','run_id':run_id,'head':head,'initiator_id':initiator,'reviewer_id':OWNER_ID,'environment_id':environment,'publishing':'NOT_ATTEMPTED'}
+
+          def public_get(path):
+              req=urllib.request.Request('https://api.github.com/repos/'+REPO+path, headers={'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cc-admission-only'})
+              with urllib.request.urlopen(req,timeout=15) as r:
+                  return json.load(r)
+
+          if __name__=='__main__':
+              try: print(json.dumps(admit(os.environ,public_get),sort_keys=True))
+              except Exception:
+                  raise SystemExit('ADMISSION_DENIED: missing, inconsistent or unavailable evidence')
+          PYCODE
